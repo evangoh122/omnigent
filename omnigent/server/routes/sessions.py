@@ -3104,6 +3104,30 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     return canonical
 
 
+def _routed_harness_override(routed: str | None, current: str | None) -> str | None:
+    """Resolve a router-selected harness into an applicable brain override.
+
+    Returns the canonical harness only when the router picked a valid brain
+    harness that differs from the session's current one; otherwise ``None``
+    (no switch — same harness, unknown harness, or nothing returned).
+
+    :param routed: The harness the routing endpoint selected, or ``None``.
+    :param current: The session's current harness (from :func:`_resolve_harness`).
+    :returns: The canonical harness to switch to, or ``None`` to leave as-is.
+    """
+    if not routed:
+        return None
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
+
+    canonical = canonicalize_harness(routed) or routed
+    if canonical not in OMNIGENT_HARNESSES:
+        return None
+    if canonical == (canonicalize_harness(current) or current):
+        return None
+    return canonical
+
+
 def _utc_day(epoch_seconds: int) -> str:
     """
     Convert a Unix epoch timestamp to its UTC calendar day.
@@ -9478,12 +9502,13 @@ async def _forward_event_to_runner(
     effective_runner_override = (
         body.model_override if body.model_override is not None else conv.model_override
     )
+    effective_harness_override: str | None = None
     # ── Server-side intelligent routing ──────────────────────────────
     # When the session toggle is ON and no model has been chosen yet,
-    # call the judge LLM on the FIRST message to pick the model for
-    # the entire session.  The verdict is persisted as model_override
-    # on the conversation so subsequent turns reuse it without another
-    # judge call.
+    # call the routing endpoint on the FIRST message to pick the model
+    # (and possibly harness) for the entire session.  The verdict is
+    # persisted as model_override / harness_override on the conversation
+    # so subsequent turns reuse it without another routing call.
     # Route if: toggle is on for this session (top-level), OR this is a
     # sub-agent and its parent session has the toggle on.
     _parent_routing_on = False
@@ -9536,12 +9561,34 @@ async def _forward_event_to_runner(
                         session_id,
                         exc_info=True,
                     )
+                # The router may switch harness too. Apply it when it is a
+                # valid brain harness that differs from the current one.
+                _routed_harness = _routed_harness_override(
+                    (_verdict or {}).get("harness"), _harness
+                )
+                if _routed_harness is not None:
+                    effective_harness_override = _routed_harness
+                    try:
+                        await asyncio.to_thread(
+                            conversation_store.update_conversation,
+                            session_id,
+                            harness_override=_routed_harness,
+                        )
+                    except (OSError, ValueError):
+                        _logger.warning(
+                            "smart_routing: failed to persist harness_override "
+                            "for session=%s; turn still uses routed harness",
+                            session_id,
+                            exc_info=True,
+                        )
     # ────────────────────────────────────────────────────────────────
     if effective_runner_override is not None:
         runner_body["model_override"] = effective_runner_override
-    # Per-session brain-harness override — create-time only, so no
-    # per-event value exists; the persisted column is the source.
-    if conv.harness_override is not None:
+    # Per-session brain-harness override — the router's pick (this turn)
+    # wins over the persisted create-time column.
+    if effective_harness_override is not None:
+        runner_body["harness_override"] = effective_harness_override
+    elif conv.harness_override is not None:
         runner_body["harness_override"] = conv.harness_override
 
     # The runner's sessions-native POST returns 202 immediately
@@ -9780,6 +9827,24 @@ async def _dispatch_session_event_to_runner(
                             session_id,
                             exc_info=True,
                         )
+                    # A running native terminal cannot switch harness live,
+                    # but persist the router's pick so a respawn honours it.
+                    _native_harness = _routed_harness_override(
+                        (_native_verdict or {}).get("harness"), _harness
+                    )
+                    if _native_harness is not None:
+                        try:
+                            await asyncio.to_thread(
+                                conversation_store.update_conversation,
+                                session_id,
+                                harness_override=_native_harness,
+                            )
+                        except (OSError, ValueError):
+                            _logger.warning(
+                                "smart_routing: harness persist failed for native session=%s",
+                                session_id,
+                                exc_info=True,
+                            )
                     # For claude-native: inject /model into the running
                     # terminal so the change takes effect immediately
                     # (model_override alone is only applied at spawn).

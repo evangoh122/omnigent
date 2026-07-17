@@ -3221,23 +3221,28 @@ def server(
 
     server_llm = parse_server_llm(cfg.get("llm"))
 
-    # Build the default LLM-based routing client when BOTH the server
-    # has an ``llm:`` config AND the feature is explicitly enabled via
-    # OMNIGENT_SMART_ROUTING=1.  Hidden by default — managed deployments
-    # override RuntimeCaps.routing_client with their own implementation.
+    # Enable server-side routing when the config declares a
+    # ``routing.endpoint``.  The routing decision is delegated to that
+    # remote ``routes:select`` endpoint; the bearer token is reused from
+    # the server ``llm:`` connection/profile.  Managed deployments can
+    # still override RuntimeCaps.routing_client with their own impl.
     routing_client = None
-    if server_llm is not None and os.environ.get("OMNIGENT_SMART_ROUTING") == "1":
-        from omnigent.runtime.policies.builder import (
-            _build_policy_llm_client,
-            _resolve_server_llm_connection,
+    routing_cfg = cfg.get("routing") or {}
+    routing_endpoint = routing_cfg.get("endpoint")
+    if routing_endpoint:
+        _routing_token = None
+        if server_llm is not None:
+            from omnigent.runtime.policies.builder import _resolve_server_llm_connection
+
+            _conn = _resolve_server_llm_connection(server_llm)
+            _routing_token = (_conn or {}).get("api_key")
+        from omnigent.server.smart_routing import LLMRoutingClient
+
+        routing_client = LLMRoutingClient(
+            routing_endpoint,
+            token=_routing_token,
+            router=routing_cfg.get("router", "task_v0"),
         )
-
-        _conn = _resolve_server_llm_connection(server_llm)
-        _policy_client = _build_policy_llm_client(server_llm, _conn)
-        if _policy_client is not None:
-            from omnigent.server.smart_routing import LLMRoutingClient
-
-            routing_client = LLMRoutingClient(_policy_client)
 
     caps = RuntimeCaps(
         execution_timeout=int(effective_timeout),

@@ -1,22 +1,25 @@
 """Tests for the server-side intelligent model routing module.
 
 Covers model inference, the RoutingClient protocol, the default
-LLMRoutingClient, and the public ``route_turn`` entry point.
+LLMRoutingClient (which calls a remote ``routes:select`` endpoint), and
+the public ``route_turn`` entry point.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from omnigent.server.smart_routing import (
     LLMRoutingClient,
     RoutingResult,
-    _build_rubric,
     fetch_runner_models,
     infer_models,
     route_turn,
@@ -25,36 +28,33 @@ from omnigent.server.smart_routing import (
 # ── Stubs ───────────────────────────────────────────────────────────
 
 
-@dataclass
-class _FakeOutputText:
-    text: str
-    type: str = "output_text"
+@contextlib.contextmanager
+def _mock_endpoint(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> Iterator[None]:
+    """Patch ``httpx.AsyncClient`` so the routing client hits *handler*.
+
+    The client constructs its own ``httpx.AsyncClient`` internally, so we
+    swap in a factory that injects a ``MockTransport``.
+    """
+    real = httpx.AsyncClient
+
+    def _factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real(*args, **kwargs)
+
+    with patch("httpx.AsyncClient", _factory):
+        yield
 
 
-@dataclass
-class _FakeMessageOutput:
-    content: list[_FakeOutputText]
-    type: str = "message"
-
-
-@dataclass
-class _FakeResponse:
-    """Minimal stub matching omnigent.llms.types.Response."""
-
-    output: list[_FakeMessageOutput]
-
-
-class _FakeLLMClient:
-    """Fake PolicyLLMClient that returns a canned verdict."""
-
-    def __init__(self, verdict: dict[str, Any]) -> None:
-        self._verdict = verdict
-
-    async def create(self, **kwargs: Any) -> _FakeResponse:
-        text = json.dumps(self._verdict)
-        return _FakeResponse(
-            output=[_FakeMessageOutput(content=[_FakeOutputText(text=text)])],
-        )
+def _select_response(model: str | None, harness: str | None, rationale: str = "") -> str:
+    """Build a ``SelectRouteResponse`` JSON body (camelCase, as a gateway emits)."""
+    option: dict[str, str] = {}
+    if model is not None:
+        option["model"] = model
+    if harness is not None:
+        option["harness"] = harness
+    return json.dumps({"routeSelection": [{"routeOption": option}], "rationale": rationale})
 
 
 class _FakeRoutingClient:
@@ -62,11 +62,13 @@ class _FakeRoutingClient:
 
     def __init__(self, result: RoutingResult | None) -> None:
         self._result = result
+        self.seen_available: dict[str, list[str]] | None = None
 
     async def route(
         self, message: str, available_models: dict[str, list[str]]
     ) -> RoutingResult | None:
-        del message, available_models
+        del message
+        self.seen_available = available_models
         return self._result
 
 
@@ -114,66 +116,64 @@ def test_infer_models_unknown_harness() -> None:
     assert infer_models(None) is None
 
 
-# ── _build_rubric ───────────────────────────────────────────────────
-
-
-def test_build_rubric_includes_all_models() -> None:
-    available = {
-        "claude-sdk": ["databricks-claude-haiku-4-5", "databricks-claude-opus-4-8"],
-    }
-    rubric = _build_rubric(available)
-    assert "databricks-claude-haiku-4-5" in rubric
-    assert "databricks-claude-opus-4-8" in rubric
-    assert "strict JSON" in rubric
-    assert "haiku" in rubric and "opus" in rubric
-
-
-def test_build_rubric_shows_harness_names() -> None:
-    available = {
-        "claude-sdk": ["databricks-claude-haiku-4-5"],
-        "codex": ["databricks-gpt-5-4-nano"],
-    }
-    rubric = _build_rubric(available)
-    assert "claude-sdk" in rubric
-    assert "codex" in rubric
-    assert "databricks-claude-haiku-4-5" in rubric
-    assert "databricks-gpt-5-4-nano" in rubric
-
-
-# ── LLMRoutingClient ───────────────────────────────────────────────
+# ── LLMRoutingClient (remote routes:select endpoint) ───────────────
 
 
 @pytest.mark.asyncio
 async def test_llm_routing_client_returns_result() -> None:
-    verdict = {
-        "harness": "claude-sdk",
-        "model": "databricks-claude-opus-4-8",
-        "rationale": "hard refactor",
-    }
-    client = LLMRoutingClient(_FakeLLMClient(verdict))
+    """Happy path: the endpoint's selected model + harness flow through."""
+    captured: dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("Authorization")
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            text=_select_response("databricks-claude-opus-4-8", "claude-sdk", "hard refactor"),
+        )
+
     models = infer_models("claude-sdk")
     assert models is not None
-    result = await client.route("refactor auth", {"claude-sdk": models})
+    client = LLMRoutingClient(
+        "https://host/ai-gateway/routing/v1", token="tok123", router="task_v0"
+    )
+    with _mock_endpoint(_handler):
+        result = await client.route("refactor auth", {"claude-sdk": models})
+
     assert result is not None
     assert result.model == "databricks-claude-opus-4-8"
     assert result.rationale == "hard refactor"
     assert result.harness == "claude-sdk"
+    # Endpoint shape: base + routes:select, bearer token, router (not router_name),
+    # and each option carries both model AND harness.
+    assert captured["url"] == "https://host/ai-gateway/routing/v1/routes:select"
+    assert captured["auth"] == "Bearer tok123"
+    assert captured["body"]["route_selector"] == {"router": "task_v0"}
+    assert captured["body"]["route_options"][0] == {
+        "model": models[0],
+        "harness": "claude-sdk",
+    }
+    assert captured["body"]["task"]["prompt"] == "refactor auth"
 
 
 @pytest.mark.asyncio
 async def test_llm_routing_client_harness_mismatch_re_resolves() -> None:
-    """If the judge picks a harness that doesn't own the model, fall back."""
+    """If the endpoint picks a harness that doesn't own the model, fall back."""
     claude_models = infer_models("claude-sdk")
     assert claude_models is not None
-    verdict = {
-        "harness": "codex",  # codex doesn't have claude models
-        "model": "databricks-claude-opus-4-8",
-        "rationale": "deep reasoning",
-    }
-    client = LLMRoutingClient(_FakeLLMClient(verdict))
-    result = await client.route(
-        "hard task", {"claude-sdk": claude_models, "codex": ["databricks-gpt-5-4"]}
-    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        # codex doesn't have claude models
+        return httpx.Response(
+            200, text=_select_response("databricks-claude-opus-4-8", "codex", "deep")
+        )
+
+    client = LLMRoutingClient("http://h/v1")
+    with _mock_endpoint(_handler):
+        result = await client.route(
+            "hard task", {"claude-sdk": claude_models, "codex": ["databricks-gpt-5-4"]}
+        )
     assert result is not None
     assert result.model == "databricks-claude-opus-4-8"
     # harness re-resolved to the one that owns the model
@@ -181,54 +181,85 @@ async def test_llm_routing_client_harness_mismatch_re_resolves() -> None:
 
 
 @pytest.mark.asyncio
-async def test_llm_routing_client_unknown_harness_re_resolves() -> None:
-    """If the judge returns an unrecognised harness, fall back to model ownership."""
+async def test_llm_routing_client_omitted_harness_re_resolves() -> None:
+    """When the endpoint omits harness, resolve it from the model owner."""
     models = infer_models("claude-sdk")
     assert models is not None
-    verdict = {
-        "harness": "hallucinated-harness",
-        "model": "databricks-claude-haiku-4-5",
-        "rationale": "simple task",
-    }
-    client = LLMRoutingClient(_FakeLLMClient(verdict))
-    result = await client.route("hello", {"claude-sdk": models})
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, text=_select_response("databricks-claude-haiku-4-5", None, "simple")
+        )
+
+    client = LLMRoutingClient("http://h/v1")
+    with _mock_endpoint(_handler):
+        result = await client.route("hello", {"claude-sdk": models})
     assert result is not None
     assert result.model == "databricks-claude-haiku-4-5"
     assert result.harness == "claude-sdk"
 
 
 @pytest.mark.asyncio
-async def test_llm_routing_client_clamps_hallucinated_model() -> None:
-    verdict = {"harness": "claude-sdk", "model": "hallucinated-model", "rationale": "hard"}
-    client = LLMRoutingClient(_FakeLLMClient(verdict))
+async def test_llm_routing_client_clamps_unknown_model() -> None:
+    """A model the endpoint returns that we did not offer is clamped to cheapest."""
     models = infer_models("claude-sdk")
     assert models is not None
-    result = await client.route("hard task", {"claude-sdk": models})
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=_select_response("hallucinated-model", "claude-sdk"))
+
+    client = LLMRoutingClient("http://h/v1")
+    with _mock_endpoint(_handler):
+        result = await client.route("hard task", {"claude-sdk": models})
     assert result is not None
     assert result.model == models[0]  # clamped to cheapest
 
 
 @pytest.mark.asyncio
-async def test_llm_routing_client_rejects_empty_model() -> None:
-    verdict = {"harness": "claude-sdk", "model": "", "rationale": "x"}
-    client = LLMRoutingClient(_FakeLLMClient(verdict))
+async def test_llm_routing_client_rejects_empty_selection() -> None:
+    """An empty route_selection yields no verdict."""
     models = infer_models("claude-sdk")
     assert models is not None
-    result = await client.route("hello", {"claude-sdk": models})
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=json.dumps({"routeSelection": []}))
+
+    client = LLMRoutingClient("http://h/v1")
+    with _mock_endpoint(_handler):
+        result = await client.route("hello", {"claude-sdk": models})
     assert result is None
 
 
 @pytest.mark.asyncio
-async def test_llm_routing_client_returns_none_on_error() -> None:
-    class _BrokenLLM:
-        async def create(self, **kwargs: Any) -> None:
-            raise TypeError("boom")
-
-    client = LLMRoutingClient(_BrokenLLM())
+async def test_llm_routing_client_returns_none_on_http_error() -> None:
+    """Fail open on a non-2xx response."""
     models = infer_models("claude-sdk")
     assert models is not None
-    result = await client.route("hello", {"claude-sdk": models})
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="boom")
+
+    client = LLMRoutingClient("http://h/v1")
+    with _mock_endpoint(_handler):
+        result = await client.route("hello", {"claude-sdk": models})
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_llm_routing_client_omits_auth_without_token() -> None:
+    """No Authorization header when no token is configured."""
+    captured: dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["auth"] = request.headers.get("Authorization")
+        return httpx.Response(200, text=_select_response("databricks-claude-haiku-4-5", None))
+
+    models = infer_models("claude-sdk")
+    assert models is not None
+    client = LLMRoutingClient("http://h/v1")
+    with _mock_endpoint(_handler):
+        await client.route("hello", {"claude-sdk": models})
+    assert captured["auth"] is None
 
 
 # ── fetch_runner_models ────────────────────────────────────────────
@@ -319,7 +350,9 @@ async def test_route_turn_uses_caps_routing_client() -> None:
         model, v = await route_turn("claude-sdk", "hello")
     assert model == "databricks-claude-haiku-4-5"
     assert v is not None
-    assert "tier" not in v
+    # The verdict now surfaces the routed harness alongside the model.
+    assert v["harness"] == "claude-sdk"
+    assert v["model"] == "databricks-claude-haiku-4-5"
 
 
 @pytest.mark.asyncio
@@ -346,7 +379,7 @@ async def test_route_turn_uses_runner_catalog_when_available() -> None:
     expected = RoutingResult(
         model="databricks-claude-opus-4-8",
         rationale="complex task",
-        harness="self",
+        harness="claude-sdk",
     )
 
     mock_response = MagicMock()
@@ -367,7 +400,8 @@ async def test_route_turn_uses_runner_catalog_when_available() -> None:
     mock_client = MagicMock()
     mock_client.get = AsyncMock(return_value=mock_response)
 
-    caps = _FakeCaps(routing_client=_FakeRoutingClient(expected))
+    routing_client = _FakeRoutingClient(expected)
+    caps = _FakeCaps(routing_client=routing_client)
     with patch("omnigent.runtime._globals._caps", new=caps):
         model, _v = await route_turn(
             "claude-sdk",
@@ -376,6 +410,11 @@ async def test_route_turn_uses_runner_catalog_when_available() -> None:
             runner_client=mock_client,
         )
     assert model == "databricks-claude-opus-4-8"
+    # The live "self" catalog entry is keyed by the session's harness so the
+    # routing endpoint receives a meaningful harness with each model.
+    assert routing_client.seen_available == {
+        "claude-sdk": ["databricks-claude-haiku-4-5", "databricks-claude-opus-4-8"]
+    }
     # Runner endpoint was called
     mock_client.get.assert_called_once()
     call_url = mock_client.get.call_args[0][0]

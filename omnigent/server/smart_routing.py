@@ -3,15 +3,14 @@
 Infers available models from the session's harness type and delegates
 the routing decision to the :class:`RoutingClient` on
 :attr:`RuntimeCaps.routing_client`.  The default implementation
-(:class:`LLMRoutingClient`) calls the server-level LLM with a prompt
-that describes each model's capabilities directly — no tier abstraction.
-Managed deployments can swap in a different implementation via
-``RuntimeCaps``.
+(:class:`LLMRoutingClient`) forwards the task and candidate
+model/harness pairs to a remote ``routes:select`` endpoint and applies
+the route it returns.  Managed deployments can swap in a different
+implementation via ``RuntimeCaps``.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
@@ -80,8 +79,8 @@ class RoutingResult:
     """The routing client's recommendation.
 
     :param model: Model id to use, e.g. ``"databricks-claude-opus-4-8"``.
-    :param rationale: One-sentence explanation from the judge.
-    :param harness: The harness the judge selected, e.g. ``"claude-sdk"``.
+    :param rationale: One-sentence explanation from the router.
+    :param harness: The harness the router selected, e.g. ``"claude-sdk"``.
         ``None`` when the routing client does not distinguish harnesses (e.g.
         single-harness calls or custom implementations that omit it).
     """
@@ -179,148 +178,125 @@ def _flatten_models(available_models: dict[str, list[str]]) -> list[str]:
     return result
 
 
-# ── Default LLM-based implementation ───────────────────────────────────────
+# ── Default remote-endpoint implementation ─────────────────────────────────
 
-_JUDGE_SYSTEM_TEMPLATE = """\
-You are a model router for a coding assistant. Given the user's message,
-pick the harness and model best suited for the task.
-
-Available harnesses and their models:
-{harness_menu}
-
-Harness descriptions:
-- claude-sdk / claude-native: Claude Code harness; best for multi-file
-  refactors, test writing, and deep reasoning chains.
-- codex / codex-native: Codex harness; best for narrow, well-scoped
-  code changes.
-- pi: Multi-model headless harness; can run both Claude and GPT models;
-  best for read-only exploration, review, and cross-vendor verification.
-
-Model tiers (cheapest → most capable within each family):
-- Claude: haiku < sonnet < opus
-- GPT: *-nano < *-mini < base (e.g. gpt-5-4-nano < gpt-5-4-mini < gpt-5-4 < gpt-5-5)
-
-Trade-off guidance — classify the task and pick the corresponding model:
-
-  SIMPLE   → cheapest available model (haiku for Claude; nano for GPT)
-             Examples: greetings, quick lookups, one-line fixes, trivial Q&A.
-
-  MODERATE → mid-range model (sonnet for Claude; mini for GPT)
-             Examples: single-file edits, debugging a known issue, brief explanations.
-
-  COMPLEX  → most capable model (opus for Claude; newest base GPT)
-             Examples: multi-file refactors, architecture decisions, security analysis,
-             long reasoning chains, tasks requiring high accuracy or broad context.
-
-The rationale field must follow this exact pattern so the explanation is consistent
-with the model chosen:
-  "This is a [SIMPLE/MODERATE/COMPLEX] task ([brief reason]); \
-selected [cheapest/mid-range/most capable] model [model-id]."
-
-Return **strict JSON only**:
-{{"harness": "<harness-id>", "model": "<model-id>", "rationale": "<sentence>"}}
-"""
-
-
-def _build_rubric(available_models: dict[str, list[str]]) -> str:
-    """Format the judge prompt with the harness → models structure."""
-    sections: list[str] = []
-    for harness, models in available_models.items():
-        model_lines = "\n".join(f"    - {m}" for m in models)
-        sections.append(f"  harness: {harness}\n{model_lines}")
-    return _JUDGE_SYSTEM_TEMPLATE.format(harness_menu="\n".join(sections))
-
-
-_VERDICT_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "harness": {"type": "string"},
-        "model": {"type": "string"},
-        "rationale": {"type": "string"},
-    },
-    "required": ["harness", "model", "rationale"],
-    "additionalProperties": False,
-}
+# Route name appended to the caller-configured base endpoint. The base is
+# everything up to and including ``/v1`` (OpenAI-style), so we only add the
+# resource verb here.
+_SELECT_ROUTE = "routes:select"
 
 
 class LLMRoutingClient:
-    """Default routing client using the server-level PolicyLLMClient."""
+    """Routing client that delegates the decision to a remote ``routes:select`` endpoint.
 
-    def __init__(self, llm_client: Any) -> None:  # type: ignore[explicit-any]
-        self._llm = llm_client
+    The endpoint speaks the ``omnigent.api.routing.v1`` contract: it is
+    given the candidate ``(model, harness)`` pairs and the task prompt, and
+    returns the selected route. Failures fail open (``route()`` returns
+    ``None``) so a routing outage never blocks a turn.
+
+    :param endpoint: Base routing URL up to ``/v1`` (e.g.
+        ``https://host/ai-gateway/routing/v1``); ``routes:select`` is
+        appended.
+    :param token: Bearer token for the ``Authorization`` header, or
+        ``None`` for an unauthenticated endpoint.
+    :param router: Name of the routing strategy to request, e.g.
+        ``"task_v0"``.
+    :param timeout: Per-request timeout in seconds.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        token: str | None = None,
+        router: str = "task_v0",
+        timeout: float = 10.0,
+    ) -> None:
+        self._url = f"{endpoint.rstrip('/')}/{_SELECT_ROUTE}"
+        self._token = token
+        self._router = router
+        self._timeout = timeout
 
     async def route(
         self,
         message: str,
         available_models: dict[str, list[str]],
     ) -> RoutingResult | None:
+        import httpx
+
         flat = _flatten_models(available_models)
-        rubric = _build_rubric(available_models)
+        # Build the request body directly (not via the proto): the endpoint
+        # expects ``route_selector.router`` (the proto's field is
+        # ``router_name``; the gateway maps it).
+        body = {
+            "route_options": [
+                {"model": m, "harness": h}
+                for h, models in available_models.items()
+                for m in models
+            ],
+            "task": {"prompt": message[:4000]},
+            "route_selector": {"router": self._router},
+        }
+        headers = {"Content-Type": "application/json"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+
         _logger.info("LLMRoutingClient: available_models=%s", dict(available_models))
         try:
-            response = await self._llm.create(
-                instructions=rubric,
-                input=[
-                    {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": message[:4000]}],
-                    }
-                ],
-                text={
-                    "format": {
-                        "type": "json_schema",
-                        "name": "routing_verdict",
-                        "strict": True,
-                        "schema": _VERDICT_SCHEMA,
-                    }
-                },
-            )
-            text = response.output[0].content[0].text
-            _logger.info("LLMRoutingClient: raw response: %s", text[:500])
-            verdict = json.loads(text)
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.post(self._url, json=body, headers=headers)
+                resp.raise_for_status()
+            selection = _parse_select_response(resp.text)
         except Exception:  # noqa: BLE001  # fail-open
-            _logger.warning("LLMRoutingClient: judge call failed", exc_info=True)
+            _logger.warning("LLMRoutingClient: routes:select call failed", exc_info=True)
             return None
 
-        model = verdict.get("model")
-        rationale = verdict.get("rationale", "")
-        if not model or not isinstance(model, str):
+        if selection is None:
+            return None
+        model, harness, rationale = selection
+        if not model:
             return None
 
-        # Clamp hallucinated models to the cheapest available.
-        if model not in flat:
-            if flat:
-                _logger.info(
-                    "LLMRoutingClient: clamping unknown model %r to %s",
-                    model,
-                    flat[0],
-                )
-                model = flat[0]
-            else:
-                return None
+        # Clamp a model the endpoint returned that we did not offer to the
+        # cheapest available candidate.
+        if flat and model not in flat:
+            _logger.info("LLMRoutingClient: clamping unknown model %r to %s", model, flat[0])
+            model = flat[0]
+        elif not flat:
+            return None
 
-        # Resolve the harness: use the judge's pick only when it is both a
-        # known harness key AND actually contains the chosen model.  If
-        # either check fails, fall back to the first harness that owns the
-        # (possibly clamped) model.
-        chosen_harness = verdict.get("harness")
+        # Resolve the harness: trust the endpoint's pick only when it both is
+        # a known harness key AND owns the (possibly clamped) model. Otherwise
+        # fall back to the first harness that owns the model.
         if (
-            not isinstance(chosen_harness, str)
-            or chosen_harness not in available_models
-            or model not in available_models[chosen_harness]
+            not harness
+            or harness not in available_models
+            or model not in available_models[harness]
         ):
-            if isinstance(chosen_harness, str) and chosen_harness in available_models:
-                _logger.info(
-                    "LLMRoutingClient: harness %r does not contain model %r; re-resolving",
-                    chosen_harness,
-                    model,
-                )
-            chosen_harness = next(
+            harness = next(
                 (h for h, models in available_models.items() if model in models),
                 None,
             )
 
-        return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
+        return RoutingResult(model=model, rationale=rationale, harness=harness)
+
+
+def _parse_select_response(text: str) -> tuple[str | None, str | None, str] | None:
+    """Parse a ``SelectRouteResponse`` JSON body into ``(model, harness, rationale)``.
+
+    Uses the generated proto binding with ``ignore_unknown_fields`` for
+    forward-compat. Returns ``None`` when the response carries no route
+    selection.
+    """
+    from google.protobuf import json_format
+
+    from omnigent.api.routing.v1.routing_pb2 import SelectRouteResponse
+
+    resp = json_format.Parse(text, SelectRouteResponse(), ignore_unknown_fields=True)
+    if not resp.route_selection:
+        return None
+    option = resp.route_selection[0].route_option
+    return option.model or None, option.harness or None, resp.rationale or ""
 
 
 # ── Public API ──────────────────────────────────────────────────────────────
@@ -351,12 +327,14 @@ async def route_turn(
     # Prefer live runner catalog — but only the "self" worker entry.
     # The catalog includes sub-agent workers (claude_code, pi, codex…);
     # for brain-turn routing we only want the models this session's own
-    # harness can run, not the sub-agents' model lists.
+    # harness can run, not the sub-agents' model lists.  Key the entry by
+    # the session's harness (falling back to "self") so the routing
+    # endpoint receives a meaningful harness alongside each model.
     available: dict[str, list[str]] | None = None
     if session_id and runner_client is not None:
         catalog = await fetch_runner_models(session_id, runner_client)
         if catalog and "self" in catalog:
-            available = {"self": catalog["self"]}
+            available = {harness or "self": catalog["self"]}
     if not available:
         models = infer_models(harness)
         if models is None:
@@ -368,8 +346,13 @@ async def route_turn(
         return None, None
 
     _logger.info(
-        "smart_routing: model=%s rationale=%s",
+        "smart_routing: model=%s harness=%s rationale=%s",
         result.model,
+        result.harness,
         result.rationale,
     )
-    return result.model, {"model": result.model, "rationale": result.rationale}
+    return result.model, {
+        "model": result.model,
+        "harness": result.harness,
+        "rationale": result.rationale,
+    }
